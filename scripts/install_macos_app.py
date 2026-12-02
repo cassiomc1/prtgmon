@@ -124,6 +124,9 @@ def build_app_bundle(
     register=True,
 ):
     """Builds and installs a self-contained macOS .app bundle for PRTG Monitor TUI."""
+    if not isinstance(app_name, str) or not app_name.strip() or any(c in app_name for c in "/\\\x00"):
+        raise ValueError("Application name must be a non-empty filename without path separators.")
+
     repo_root = os.path.abspath(repo_root)
     dest_dir = os.path.abspath(os.path.expanduser(dest_dir))
     icon_path = os.path.abspath(os.path.expanduser(icon_path))
@@ -136,7 +139,21 @@ def build_app_bundle(
     os.makedirs(dest_dir, exist_ok=True)
     dest_bundle = os.path.join(dest_dir, f"{app_name}.app")
 
-    with tempfile.TemporaryDirectory(prefix="prtgmon_app_") as tmpdir:
+    if os.path.lexists(dest_bundle):
+        if os.path.islink(dest_bundle) or not os.path.isdir(dest_bundle):
+            raise ValueError(f"Refusing to replace a symlink or non-directory: {dest_bundle}")
+        try:
+            with open(os.path.join(dest_bundle, "Contents", "Info.plist"), "rb") as f:
+                existing_plist = plistlib.load(f)
+        except (OSError, ValueError, plistlib.InvalidFileException) as e:
+            raise ValueError(f"Refusing to replace an invalid app bundle: {dest_bundle}") from e
+        if not isinstance(existing_plist, dict) or existing_plist.get("CFBundleIdentifier") != BUNDLE_ID:
+            raise ValueError(f"Refusing to replace an unrelated app bundle: {dest_bundle}")
+
+    tmpdir = tempfile.mkdtemp(prefix=".prtgmon_app_", dir=dest_dir)
+    backup_bundle = os.path.join(tmpdir, "previous.app")
+    installed = False
+    try:
         staged_bundle = os.path.join(tmpdir, f"{app_name}.app")
         contents_dir = os.path.join(staged_bundle, "Contents")
         macos_dir = os.path.join(contents_dir, "MacOS")
@@ -167,27 +184,44 @@ def build_app_bundle(
 
         generate_icns(icon_path, os.path.join(resources_dir, "AppIcon.icns"))
 
-        if os.path.exists(dest_bundle):
-            shutil.rmtree(dest_bundle)
-        shutil.copytree(staged_bundle, dest_bundle, symlinks=True)
-
-    if sign:
-        subprocess.run(
-            ["codesign", "--force", "--deep", "--sign", "-", dest_bundle],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-    if register:
-        subprocess.run(["touch", dest_bundle], check=True)
-        if os.path.exists(LSREGISTER_BIN):
+        if sign:
             subprocess.run(
-                [LSREGISTER_BIN, "-f", dest_bundle],
+                ["codesign", "--force", "--deep", "--sign", "-", staged_bundle],
                 check=True,
                 capture_output=True,
                 text=True,
             )
+            subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", staged_bundle],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        if os.path.exists(dest_bundle):
+            os.replace(dest_bundle, backup_bundle)
+        try:
+            os.replace(staged_bundle, dest_bundle)
+            if register:
+                subprocess.run(["touch", dest_bundle], check=True)
+                if os.path.exists(LSREGISTER_BIN):
+                    subprocess.run(
+                        [LSREGISTER_BIN, "-f", dest_bundle],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+        except (OSError, subprocess.SubprocessError):
+            if os.path.exists(dest_bundle):
+                os.replace(dest_bundle, staged_bundle)
+            if os.path.exists(backup_bundle):
+                os.replace(backup_bundle, dest_bundle)
+            raise
+        installed = True
+    finally:
+        # Keep the backup recoverable if restoring the previous bundle also fails.
+        if installed or not os.path.exists(backup_bundle):
+            shutil.rmtree(tmpdir)
 
     return dest_bundle
 
@@ -247,7 +281,7 @@ def main(argv=None):
             sign=not args.no_sign,
             register=not args.no_register,
         )
-    except (OSError, subprocess.SubprocessError) as e:
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
         print(f"Failed to build/install macOS app bundle: {e}", file=sys.stderr)
         return 1
 
